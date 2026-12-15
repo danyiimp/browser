@@ -71,6 +71,9 @@ pub const Proto = EventTarget;
 
 _proto: *EventTarget,
 _frame: js.FrameHandle,
+// False while this Window is mid-navigation, before `_frame` points at the
+// new realm. The access check must not follow `_frame` in that gap.
+_realm_ready: bool = false,
 _document: *Document,
 _css: CSS = .init,
 _crypto: Crypto = .init,
@@ -1118,18 +1121,11 @@ pub const Access = union(enum) {
     window: *Window,
     cross_origin: *CrossOriginWindow,
 
-    pub fn init(callee: *Window, accessing: *Window) Access {
-        if (callee == accessing) {
-            // common enough that it's worth the check
-            return .{ .window = accessing };
-        }
-
-        if (sameOrigin(callee, accessing)) {
-            // two different windows, but same origin, return the full window
-            return .{ .window = accessing };
-        }
-
-        return .{ .cross_origin = &accessing._cross_origin_wrapper };
+    pub fn init(_: *Window, accessing: *Window) Access {
+        // One WindowProxy per browsing context: the frame's global proxy,
+        // reused across navigations. Cross-origin reads of that same object
+        // go through the access-check handler below.
+        return .{ .window = accessing };
     }
 
     fn sameOrigin(a: *const Window, b: *const Window) bool {
@@ -1139,6 +1135,172 @@ pub const Access = union(enum) {
         return frame_a.js.origin == frame_b.js.origin;
     }
 };
+
+const v8 = js.v8;
+
+// True when `accessing` may see the full Window. A failed check does not
+// throw: V8 calls the cross-origin interceptors installed on the global
+// template instead, so a saved contentWindow keeps its identity and still
+// exposes postMessage, closed, length, and the rest of the allowlist.
+pub fn windowMayAccess(accessing_context: ?*const v8.Context, accessed_object: ?*const v8.Object, _: ?*const v8.Value) callconv(.c) bool {
+    const accessing = accessing_context orelse return true;
+    const accessed = accessed_object orelse return true;
+    const embedder = v8.v8__Context__GetAlignedPointerFromEmbedderData(accessing, 1) orelse return true;
+    const accessor: *js.Context = @ptrCast(@alignCast(embedder));
+    const tao = js.TaggedOpaque.fromObject(accessor.isolate.handle, accessed) orelse return true;
+    const window = tao.as(Window) orelse return true;
+    if (!window._realm_ready) return true;
+
+    const target_frame = window._frame.get() orelse return false;
+    const accessor_frame = switch (accessor.global) {
+        .frame => |frame| frame,
+        .worker => return false,
+    };
+    return accessor_frame.js.origin == target_frame.js.origin;
+}
+
+const ProxyOp = union(enum) {
+    get: *const v8.Name,
+    set: struct { name: *const v8.Name, value: *const v8.Value },
+    query: *const v8.Name,
+    enumerate: void,
+    indexed_get: u32,
+    indexed_set: u32,
+    indexed_query: u32,
+};
+
+fn crossOriginView(caller: *js.Caller, window: *Window) !js.Object {
+    const value = try caller.local.zigValueToJs(&window._cross_origin_wrapper, .{});
+    return value.toObject();
+}
+
+fn bindCrossOriginMethod(caller: *js.Caller, func: js.Value, view: js.Object) !js.Value {
+    _ = caller;
+    const bind_val = try func.toObject().get("bind");
+    var bind_fn = bind_val.toFunction();
+    return bind_fn.callWithThis(js.Value, func, .{view.toValue()});
+}
+
+// The bridge already turns SecurityError into the DOMException tests expect.
+// Reading a forbidden name on the cross-origin view raises that exception.
+fn throwCrossOriginSecurityError(view: js.Object, caller: *js.Caller) void {
+    const key = caller.local.ctx.isolate.initStringHandle("document") catch return;
+    _ = v8.v8__Object__Get(view.handle, caller.local.handle, key);
+}
+
+fn proxyOp(handle: ?*const v8.PropertyCallbackInfo, op: ProxyOp) u32 {
+    const raw = handle orelse return js.Intercepted.no;
+    const v8_isolate = v8.v8__PropertyCallbackInfo__GetIsolate(raw) orelse return js.Intercepted.no;
+    var caller: js.Caller = undefined;
+    if (!caller.init(v8_isolate)) return js.Intercepted.no;
+    defer caller.deinit();
+
+    const info = js.Caller.PropertyCallbackInfo{ .handle = raw };
+    const window = js.TaggedOpaque.fromJS(*Window, v8_isolate, info.getThis()) catch return js.Intercepted.no;
+    const view = crossOriginView(&caller, window) catch return js.Intercepted.no;
+    const ctx = caller.local.handle;
+
+    switch (op) {
+        .get => |name| {
+            const got_handle = v8.v8__Object__Get(view.handle, ctx, @ptrCast(name)) orelse return js.Intercepted.no;
+            const got = js.Value{ .local = &caller.local, .handle = got_handle };
+            // Methods live on the cross-origin view. A call through the
+            // WindowProxy sets `this` to the proxy, which those methods
+            // reject, so hand back a function bound to the view.
+            if (got.isFunction()) {
+                const bound = bindCrossOriginMethod(&caller, got, view) catch return js.Intercepted.no;
+                info.getReturnValue().set(bound);
+            } else {
+                info.getReturnValue().set(got);
+            }
+            return js.Intercepted.yes;
+        },
+        .set => |assignment| {
+            var out: v8.MaybeBool = undefined;
+            v8.v8__Object__Set(view.handle, ctx, @ptrCast(assignment.name), assignment.value, &out);
+            if (!out.has_value) return js.Intercepted.no;
+            const ok = caller.local.zigValueToJs(out.value, .{}) catch return js.Intercepted.no;
+            info.getReturnValue().set(ok);
+            return js.Intercepted.yes;
+        },
+        .query => |name| {
+            var own: v8.MaybeBool = undefined;
+            v8.v8__Object__HasOwnProperty(view.handle, ctx, name, &own);
+            if (own.has_value and own.value) {
+                const attr = caller.local.zigValueToJs(@as(u32, v8.None), .{}) catch return js.Intercepted.no;
+                info.getReturnValue().set(attr);
+                return js.Intercepted.yes;
+            }
+            const property = js.String.toSlice(.{ .local = &caller.local, .handle = @ptrCast(name) }) catch return js.Intercepted.no;
+            const exists = window._cross_origin_wrapper.queryNamed(property) catch |err| switch (err) {
+                error.NotHandled => return js.Intercepted.no,
+                error.SecurityError => {
+                    throwCrossOriginSecurityError(view, &caller);
+                    return js.Intercepted.no;
+                },
+            };
+            if (!exists) return js.Intercepted.no;
+            const attr = caller.local.zigValueToJs(@as(u32, v8.None), .{}) catch return js.Intercepted.no;
+            info.getReturnValue().set(attr);
+            return js.Intercepted.yes;
+        },
+        .enumerate => {
+            const names = v8.v8__Object__GetOwnPropertyNames(view.handle, ctx) orelse return js.Intercepted.no;
+            info.getReturnValue().set(@as(*const v8.Value, @ptrCast(names)));
+            return js.Intercepted.yes;
+        },
+        .indexed_get => |idx| {
+            const got = v8.v8__Object__GetIndex(view.handle, ctx, idx) orelse return js.Intercepted.no;
+            info.getReturnValue().set(got);
+            return js.Intercepted.yes;
+        },
+        .indexed_set => {
+            throwCrossOriginSecurityError(view, &caller);
+            return js.Intercepted.no;
+        },
+        .indexed_query => |idx| {
+            _ = window._cross_origin_wrapper.queryIndexed(idx) catch {
+                throwCrossOriginSecurityError(view, &caller);
+                return js.Intercepted.no;
+            };
+            const attr = caller.local.zigValueToJs(@as(u32, v8.None), .{}) catch return js.Intercepted.no;
+            info.getReturnValue().set(attr);
+            return js.Intercepted.yes;
+        },
+    }
+}
+
+pub fn crossOriginWindowGet(name: ?*const v8.Name, handle: ?*const v8.PropertyCallbackInfo) callconv(.c) u32 {
+    return proxyOp(handle, .{ .get = name orelse return js.Intercepted.no });
+}
+
+pub fn crossOriginWindowSet(name: ?*const v8.Name, value: ?*const v8.Value, handle: ?*const v8.PropertyCallbackInfo) callconv(.c) u32 {
+    return proxyOp(handle, .{ .set = .{
+        .name = name orelse return js.Intercepted.no,
+        .value = value orelse return js.Intercepted.no,
+    } });
+}
+
+pub fn crossOriginWindowQuery(name: ?*const v8.Name, handle: ?*const v8.PropertyCallbackInfo) callconv(.c) u32 {
+    return proxyOp(handle, .{ .query = name orelse return js.Intercepted.no });
+}
+
+pub fn crossOriginWindowEnumerator(handle: ?*const v8.PropertyCallbackInfo) callconv(.c) u32 {
+    return proxyOp(handle, .enumerate);
+}
+
+pub fn crossOriginWindowIndexedGet(idx: u32, handle: ?*const v8.PropertyCallbackInfo) callconv(.c) u32 {
+    return proxyOp(handle, .{ .indexed_get = idx });
+}
+
+pub fn crossOriginWindowIndexedSet(idx: u32, _: ?*const v8.Value, handle: ?*const v8.PropertyCallbackInfo) callconv(.c) u32 {
+    _ = idx;
+    return proxyOp(handle, .{ .indexed_set = 0 });
+}
+
+pub fn crossOriginWindowIndexedQuery(idx: u32, handle: ?*const v8.PropertyCallbackInfo) callconv(.c) u32 {
+    return proxyOp(handle, .{ .indexed_query = idx });
+}
 
 const PostMessageCallback = struct {
     frame: *Frame,

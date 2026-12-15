@@ -462,6 +462,7 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
     self.main_js = self.js;
     self.window._performance.attach(self.js);
     self.window._frame = self.handle();
+    self.window._realm_ready = true;
     self.window._history._frame = self.window._frame;
 
     const location = try Location.init("about:blank", self);

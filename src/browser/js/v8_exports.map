@@ -1,0 +1,12 @@
+/*
+ * Same export surface as zig-v8's build-tools/v8_exports.map. The relinked
+ * libc_v8.so must not export allocator symbols.
+ */
+{
+  global:
+    v8__*;
+    v8_inspector__*;
+    std__*;
+    allocString;
+  local: *;
+};

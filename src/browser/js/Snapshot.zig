@@ -31,6 +31,26 @@ const HtmlElement = @import("../webapi/element/Html.zig");
 
 const v8 = js.v8;
 const log = lp.log;
+const Window = @import("../webapi/Window.zig");
+
+extern fn v8__ObjectTemplate__SetAccessCheckCallbackAndHandler(
+    self: *const v8.ObjectTemplate,
+    callback: *const fn (?*const v8.Context, ?*const v8.Object, ?*const v8.Value) callconv(.c) bool,
+    named: *const v8.NamedPropertyHandlerConfiguration,
+    indexed: *const v8.IndexedPropertyHandlerConfiguration,
+    data: ?*const v8.Value,
+) void;
+
+const window_proxy_external_refs = .{
+    &Window.windowMayAccess,
+    &Window.crossOriginWindowGet,
+    &Window.crossOriginWindowSet,
+    &Window.crossOriginWindowQuery,
+    &Window.crossOriginWindowEnumerator,
+    &Window.crossOriginWindowIndexedGet,
+    &Window.crossOriginWindowIndexedSet,
+    &Window.crossOriginWindowIndexedQuery,
+};
 const JsApis = bridge.JsApis;
 const PageJsApis = bridge.PageJsApis;
 const SharedWorkerJsApis = bridge.SharedWorkerJsApis;
@@ -211,7 +231,6 @@ pub fn create() !Snapshot {
         }
 
         {
-            const Window = @import("../webapi/Window.zig");
             const index = try createSnapshotContext(.window, &PageJsApis, Window.JsApi, isolate, snapshot_creator.?, &templates);
             std.debug.assert(index == 0);
         }
@@ -288,6 +307,29 @@ fn createSnapshotContext(
             .data = null,
             .flags = 0,
         });
+        // Failed access checks (cross-origin) serve the allowlist instead of
+        // V8's "no access". Same-origin reads never enter these callbacks.
+        v8__ObjectTemplate__SetAccessCheckCallbackAndHandler(global_template, Window.windowMayAccess, &.{
+            .getter = Window.crossOriginWindowGet,
+            .setter = Window.crossOriginWindowSet,
+            .query = Window.crossOriginWindowQuery,
+            .deleter = null,
+            .enumerator = Window.crossOriginWindowEnumerator,
+            .definer = null,
+            .descriptor = null,
+            .data = null,
+            .flags = v8.kOnlyInterceptStrings,
+        }, &.{
+            .getter = Window.crossOriginWindowIndexedGet,
+            .setter = Window.crossOriginWindowIndexedSet,
+            .query = Window.crossOriginWindowIndexedQuery,
+            .deleter = null,
+            .enumerator = null,
+            .definer = null,
+            .descriptor = null,
+            .data = null,
+            .flags = 0,
+        }, null);
     }
 
     // Re-run attachClass, but specifically targetting the global (Window or WGS)
@@ -508,6 +550,9 @@ fn countExternalReferences() comptime_int {
     // +1 for unknownWindowPropertyCallback used on Window's global template
     count += 1;
 
+    // WindowProxy access check and the cross-origin interceptors it installs.
+    count += window_proxy_external_refs.len;
+
     // +1 for lazyInterfaceGetter
     count += 1;
 
@@ -604,6 +649,11 @@ fn collectExternalReferences() *const ExternalReferences {
 
     references[idx] = @bitCast(@intFromPtr(&bridge.unknownWindowPropertyCallback));
     idx += 1;
+
+    inline for (window_proxy_external_refs) |callback| {
+        references[idx] = @bitCast(@intFromPtr(callback));
+        idx += 1;
+    }
 
     references[idx] = @bitCast(@intFromPtr(&lazyInterfaceGetter));
     idx += 1;

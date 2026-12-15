@@ -134,7 +134,7 @@ pub fn build(b: *Build) !void {
     // functions' sections can be addressed by the linker script.
     const v8_archive: ?Build.LazyPath = if (prebuilt_v8_path) |path| .{ .cwd_relative = path } else null;
     const v8_for_link = if (orderfile != null and v8_archive != null and !shared_v8) markHotSections(b, v8_archive.?) else v8_archive;
-    linkV8(b, lightpanda_module, enable_asan, enable_tsan, v8_for_link, shared_v8);
+    try linkV8(b, lightpanda_module, enable_asan, enable_tsan, v8_for_link, shared_v8);
     linkCurl(b, lightpanda_module, deps, enable_tsan, orderfile != null);
     linkRust(b, lightpanda_module, deps, prebuilt_rust_path);
     linkZenai(b, lightpanda_module);
@@ -422,8 +422,40 @@ fn linkV8(
     is_tsan: bool,
     prebuilt_v8_path: ?Build.LazyPath,
     shared_v8: bool,
-) void {
+) !void {
     const target = mod.resolved_target.?;
+
+    // The prebuilt shared library exports v8__* only. WindowProxy's cross-origin
+    // allowlist needs ObjectTemplate::SetAccessCheckCallbackAndHandler, which
+    // is in the static archive but hidden in libc_v8.so. Relink a copy that
+    // exports the one-line C binding. Static links compile that binding into
+    // the executable and resolve the hidden C++ symbol from the archive.
+    const linked: ?Build.LazyPath = if (shared_v8) blk: {
+        const so = switch (prebuilt_v8_path orelse {
+            std.debug.print("Shared V8 built from source does not export v8__ObjectTemplate__SetAccessCheckCallbackAndHandler. Run `make download-v8`.\n", .{});
+            return error.V8AccessCheckBinding;
+        }) {
+            .cwd_relative => |path| path,
+            else => {
+                std.debug.print("Shared V8 path must be a filesystem path.\n", .{});
+                return error.V8AccessCheckBinding;
+            },
+        };
+        break :blk .{ .cwd_relative = try ensureWindowProxySharedV8(b, so, target) };
+    } else blk: {
+        mod.addCSourceFile(.{
+            .file = b.path("src/browser/js/v8_access_check.cpp"),
+            .flags = &.{
+                "-fno-exceptions",
+                "-fno-rtti",
+                "-fno-stack-protector",
+                "-fno-sanitize=all",
+                "-fvisibility=hidden",
+                "-std=c++17",
+            },
+        });
+        break :blk prebuilt_v8_path;
+    };
 
     const dep = b.dependency("v8", .{
         .target = target,
@@ -433,10 +465,105 @@ fn linkV8(
         .inspector_subtype = false,
         .v8_enable_sandbox = is_tsan,
         .cache_root = rootPath(b, ".lp-cache"),
-        .prebuilt_v8_path = prebuilt_v8_path,
+        .prebuilt_v8_path = linked,
         .shared_v8 = shared_v8,
     });
     mod.addImport("v8", dep.module("v8"));
+}
+
+// Relink libc_v8.so so v8__ObjectTemplate__SetAccessCheckCallbackAndHandler is
+// a dynamic export. The result has to be a plain libc_v8.so path: zig-v8
+// realpaths shared prebuilts at configure time and rejects generated files.
+fn ensureWindowProxySharedV8(b: *Build, so_path: []const u8, target: Build.ResolvedTarget) ![]const u8 {
+    const archive = findV8Archive(b, so_path, target) orelse {
+        std.debug.print("No V8 static archive next to {s}. `make download-v8` fetches it; the shared library alone cannot export SetAccessCheckCallbackAndHandler.\n", .{so_path});
+        return error.V8AccessCheckBinding;
+    };
+
+    const out_dir = rootPath(b, ".lp-cache/prebuilt-v8/access-check");
+    const so_out = b.pathJoin(&.{ out_dir, "libc_v8.so" });
+    const obj_out = b.pathJoin(&.{ out_dir, "v8_access_check.o" });
+    const cpp = rootPath(b, "src/browser/js/v8_access_check.cpp");
+    const map = rootPath(b, "src/browser/js/v8_exports.map");
+
+    const stale = fileOlderThan(b, so_out, archive) or fileOlderThan(b, so_out, cpp) or fileOlderThan(b, so_out, map);
+    if (stale) {
+        std.debug.print("Linking V8 with the WindowProxy access-check export...\n", .{});
+        std.Io.Dir.cwd().createDirPath(b.graph.io, out_dir) catch |err| {
+            std.debug.print("create {s}: {t}\n", .{ out_dir, err });
+            return error.V8AccessCheckBinding;
+        };
+        try runZig(b, &.{
+            b.graph.zig_exe,       "c++",        "-c",                   "-O2",
+            "-fno-exceptions",     "-fno-rtti",  "-fno-stack-protector", "-fno-sanitize=all",
+            "-fvisibility=hidden", "-std=c++17", "-o",                   obj_out,
+            cpp,
+        });
+        try runZig(b, &.{
+            b.graph.zig_exe,                           "c++",
+            "-shared",                                 "-nostdlib++",
+            "-fno-exceptions",                         "-fno-rtti",
+            "-o",                                      so_out,
+            obj_out,                                   "-Wl,--whole-archive",
+            archive,                                   "-Wl,--no-whole-archive",
+            b.fmt("-Wl,--version-script={s}", .{map}), "-Wl,-soname,libc_v8.so",
+            "-lpthread",                               "-ldl",
+            "-lm",                                     "-lgcc_s",
+            "-lc",
+        });
+    }
+
+    b.dependOnFileMetadata(.{ .cwd_relative = so_out });
+    b.dependOnFileContents(b.path("src/browser/js/v8_access_check.cpp"));
+    b.dependOnFileContents(b.path("src/browser/js/v8_exports.map"));
+    return so_out;
+}
+
+fn findV8Archive(b: *Build, so_path: []const u8, target: Build.ResolvedTarget) ?[]const u8 {
+    const dir = std.fs.path.dirname(so_path) orelse return null;
+    const plain = std.fs.path.join(b.allocator, &.{ dir, "libc_v8.a" }) catch return null;
+    if (fileExists(b, plain)) return plain;
+
+    const action_path = ".github/actions/install/action.yml";
+    const action = std.Io.Dir.cwd().readFileAlloc(
+        b.graph.io,
+        rootPath(b, action_path),
+        b.allocator,
+        .limited(64 * 1024),
+    ) catch return null;
+    const version = actionDefault(action, "v8:") orelse return null;
+    const named = b.fmt("libc_v8_{s}_{s}_{s}.a", .{
+        version,
+        @tagName(target.result.os.tag),
+        @tagName(target.result.cpu.arch),
+    });
+    const path = std.fs.path.join(b.allocator, &.{ dir, named }) catch return null;
+    if (fileExists(b, path)) return path;
+    return null;
+}
+
+fn fileExists(b: *Build, path: []const u8) bool {
+    std.Io.Dir.cwd().access(b.graph.io, path, .{}) catch return false;
+    return true;
+}
+
+fn fileOlderThan(b: *Build, path: []const u8, than: []const u8) bool {
+    const io = b.graph.io;
+    const left = std.Io.Dir.cwd().statFile(io, path, .{}) catch return true;
+    const right = std.Io.Dir.cwd().statFile(io, than, .{}) catch return true;
+    return left.mtime.nanoseconds < right.mtime.nanoseconds;
+}
+
+fn runZig(b: *Build, argv: []const []const u8) !void {
+    const result = std.process.run(b.allocator, b.graph.io, .{ .argv = argv }) catch |err| {
+        std.debug.print("failed to run {s}: {t}\n", .{ argv[0], err });
+        return error.V8AccessCheckBinding;
+    };
+    defer b.allocator.free(result.stdout);
+    defer b.allocator.free(result.stderr);
+    if (result.term.success()) return;
+    std.debug.print("{s}{s}\n", .{ result.stdout, result.stderr });
+    return error.V8AccessCheckBinding;
 }
 
 fn linkRust(b: *Build, mod: *Build.Module, deps: Deps, prebuilt_rust_path: ?[]const u8) void {

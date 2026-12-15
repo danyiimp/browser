@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<meta charset="UTF-8">
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+
+<!--
+A WindowProxy taken while an iframe is still about:blank (same origin as the
+parent) stays the same object after the frame navigates cross-origin, and the
+cross-origin allowlist keeps working on that saved reference. Postmate, used
+by clasohlson.com's live chat, holds contentWindow from before the widget
+navigates and then postMessages it. localhost is cross-origin to this
+127.0.0.1 page. Navigating back to the same origin restores the full window
+on that same reference.
+-->
+
+<script id="saved_content_window_survives_cross_origin" type=module>
+  const state = await testing.async();
+  const ALT_BASE = testing.BASE_URL.replace('127.0.0.1', 'localhost');
+
+  const iframe = document.createElement('iframe');
+  document.documentElement.appendChild(iframe);
+  const early = iframe.contentWindow;
+
+  const ready = new Promise((resolve) => {
+    window.addEventListener('message', function onReady(e) {
+      if (e.data !== 'ready') return;
+      window.removeEventListener('message', onReady);
+      resolve(e);
+    });
+  });
+  iframe.src = ALT_BASE + 'frames/support/proxy_pong.html';
+  const readyEvent = await ready;
+
+  let documentError = '';
+  try {
+    void early.document;
+  } catch (err) {
+    documentError = String(err);
+  }
+  const cross = {
+    same: early === iframe.contentWindow,
+    source: readyEvent.source === early,
+    protoNull: Object.getPrototypeOf(early) === null,
+    self: early.window === early,
+    parent: early.parent === window,
+    top: early.top === window.top,
+    closed: early.closed,
+    length: early.length,
+    postMessage: typeof early.postMessage,
+    names: Object.getOwnPropertyNames(early).includes('postMessage'),
+    thenType: typeof early.then,
+  };
+
+  const pong = new Promise((resolve) => {
+    window.addEventListener('message', function onPong(e) {
+      if (!e.data || e.data.kind !== 'pong') return;
+      window.removeEventListener('message', onPong);
+      resolve(e);
+    });
+  });
+  early.postMessage('hi', '*');
+  const pongEvent = await pong;
+
+  const back = new Promise((resolve) => { iframe.onload = () => resolve(); });
+  iframe.src = testing.BASE_URL + 'frames/support/win_b.html';
+  await back;
+
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual(true, cross.same);
+    testing.expectEqual(true, cross.source);
+    testing.expectEqual(true, cross.protoNull);
+    testing.expectEqual(true, cross.self);
+    testing.expectEqual(true, cross.parent);
+    testing.expectEqual(true, cross.top);
+    testing.expectEqual(false, cross.closed);
+    testing.expectEqual(0, cross.length);
+    testing.expectEqual('function', cross.postMessage);
+    testing.expectEqual(true, cross.names);
+    testing.expectEqual('undefined', cross.thenType);
+    testing.expectEqual(true, documentError.includes('SecurityError'));
+
+    testing.expectEqual('hi', pongEvent.data.data);
+    testing.expectEqual(true, pongEvent.source === early);
+
+    testing.expectEqual(true, early === iframe.contentWindow);
+    testing.expectEqual(true, Object.getPrototypeOf(early) !== null);
+    testing.expectEqual('win_b', early.document.title);
+    testing.expectEqual(true, early.location.href.endsWith('/support/win_b.html'));
+  });
+</script>

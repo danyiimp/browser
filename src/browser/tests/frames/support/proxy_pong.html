@@ -1,0 +1,7 @@
+<!DOCTYPE html>
+<script>
+  parent.postMessage('ready', '*');
+  window.addEventListener('message', (e) => {
+    parent.postMessage({ kind: 'pong', data: e.data }, '*');
+  });
+</script>
